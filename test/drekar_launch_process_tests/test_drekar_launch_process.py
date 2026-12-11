@@ -98,10 +98,21 @@ def test_drekar_launch_process_callback_exit():
     _wait_proc_exit(launch_proc)
     print("Process exited")
 
-def _run_and_signal(code, sig):
+def _start_and_wait_ready(code):
+    """Start code, which prints "ready" when it can take the signals, and wait for that line. Signals sent before,
+    while Python is still starting, test the interpreter instead of this library: a KeyboardInterrupt at an
+    arbitrary point of the startup can leave a lock held and hang the process."""
     proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    line = proc.stdout.readline()
+    assert line.strip() == b"ready", f"Expected ready, got {line!r}"
+    return proc
+
+
+def _run_and_signal(code, sig):
+    proc = _start_and_wait_ready(code)
     try:
-        time.sleep(2)
+        # wait_exit() installs its handlers just after printing ready
+        time.sleep(0.5)
         proc.send_signal(sig)
         out, _ = proc.communicate(timeout=10)
     finally:
@@ -115,10 +126,16 @@ import pytest
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 @pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM"])
-@pytest.mark.parametrize("call", ["wait_exit()", "wait_exit_callback(evt.set); evt.wait()"])
+@pytest.mark.parametrize("call", ["wait_exit()", "wait_exit_callback()"])
 def test_drekar_launch_process_posix_signals(sig, call):
     """wait_exit() and wait_exit_callback() return on SIGINT and SIGTERM instead of the process being terminated"""
-    code = f"import threading, drekar_launch_process; evt = threading.Event(); drekar_launch_process.{call}; print('returned')"
+    if call == "wait_exit()":
+        code = ("import drekar_launch_process; print('ready', flush=True); "
+                "drekar_launch_process.wait_exit(); print('returned')")
+    else:
+        code = ("import threading, drekar_launch_process; evt = threading.Event(); "
+                "drekar_launch_process.wait_exit_callback(evt.set); print('ready', flush=True); evt.wait(); "
+                "print('returned')")
     returncode, out = _run_and_signal(code, getattr(subprocess.signal, sig))
     assert returncode == 0 and "returned" in out, f"Return code {returncode}: {out}"
 
@@ -128,11 +145,13 @@ def test_drekar_launch_process_posix_signal_burst():
     """Many signals in a row do not deadlock wait_exit_callback(). The signal handler runs between bytecodes of the
     main thread: if it took a lock (Event.set()), a signal arriving while that lock is held would hang the process."""
     code = ("import threading, drekar_launch_process; evt = threading.Event(); "
-            "drekar_launch_process.wait_exit_callback(evt.set); evt.wait(); print('returned', flush=True)")
+            "drekar_launch_process.wait_exit_callback(evt.set); print('ready', flush=True); evt.wait(); "
+            "print('returned', flush=True)")
     for i in range(15):
-        proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        proc = _start_and_wait_ready(code)
         try:
-            time.sleep(0.5 + (i % 5) * 0.1)
+            # Vary when the burst lands in the main thread's wait
+            time.sleep((i % 5) * 0.05)
             for j in range(200):
                 try:
                     os.kill(proc.pid, subprocess.signal.SIGTERM if j % 2 else subprocess.signal.SIGINT)
