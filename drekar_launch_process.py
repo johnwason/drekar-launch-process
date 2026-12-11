@@ -12,22 +12,38 @@ def wait_exit():
     else:
         _posix_wait_exit()
 
+def _posix_signal_pipe():
+    """A pipe and a signal handler that writes a byte to it. The handler must not take a lock: it runs in the main
+    thread between bytecodes, possibly while the main thread holds that lock (for example inside Event.wait()) or
+    inside another run of the handler, and would deadlock. os.write() takes no Python lock."""
+    import os
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    def handler(signum, frame):
+        try:
+            os.write(write_fd, b"x")
+        except OSError:
+            # The pipe is full: a byte is already waiting
+            pass
+    return read_fd, write_fd, handler
+
 def _posix_wait_exit():
+    import os
     import signal
     signals = [signal.SIGTERM, signal.SIGINT]
     if threading.current_thread() is threading.main_thread():
         # Handle the signals in Python until one arrives. sigwait() alone does not work: the signals must be blocked
         # in every thread for sigwait() to receive them, otherwise SIGTERM terminates the process.
-        evt = threading.Event()
-        def handler(signum, frame):
-            evt.set()
+        read_fd, write_fd, handler = _posix_signal_pipe()
         old_handlers = {s: signal.signal(s, handler) for s in signals}
         try:
-            while not evt.wait(1):
-                pass
+            # The handler runs when a signal interrupts the read; the read is retried and gets its byte (PEP 475)
+            os.read(read_fd, 1)
         finally:
             for s, h in old_handlers.items():
                 signal.signal(s, h if h is not None else signal.SIG_DFL)
+            os.close(read_fd)
+            os.close(write_fd)
     else:
         # signal.signal() only works in the main thread. Block the signals in this thread and wait for them; the
         # other threads must block them too.
@@ -39,7 +55,9 @@ def _posix_wait_exit():
     
 def wait_exit_callback(callback):
     if sys.platform != "win32":
-        evt = threading.Event()
+        import os
+        # The pipe stays open for the life of the process: the handler stays installed
+        read_fd, write_fd, signal_handler = _posix_signal_pipe()
     def t_func():
         try:
             
@@ -57,7 +75,7 @@ def wait_exit_callback(callback):
                         atexit.unregister(_stop_loop)
                     except Exception: pass
             else:
-                evt.wait()
+                os.read(read_fd, 1)
         except Exception:
             traceback.print_exc()
         callback()
@@ -69,11 +87,9 @@ def wait_exit_callback(callback):
     # Block signals in main thread
     if sys.platform != "win32":
         import signal
-        # Send signals to noop handler in main thread
-        def noop_handler(signum, frame):
-            evt.set()
-        signal.signal(signal.SIGTERM, noop_handler)
-        signal.signal(signal.SIGINT, noop_handler)
+        # The handler runs in the main thread and wakes the waiting thread through the pipe
+        signal.signal(signal.SIGTERM, signal_handler)
+        signal.signal(signal.SIGINT, signal_handler)
 
 def wait_exit_stop_loop(loop): 
     wait_exit_callback(lambda: loop.call_soon_threadsafe(loop.stop))
