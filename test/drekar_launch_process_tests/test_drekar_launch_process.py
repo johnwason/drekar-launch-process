@@ -121,3 +121,28 @@ def test_drekar_launch_process_posix_signals(sig, call):
     code = f"import threading, drekar_launch_process; evt = threading.Event(); drekar_launch_process.{call}; print('returned')"
     returncode, out = _run_and_signal(code, getattr(subprocess.signal, sig))
     assert returncode == 0 and "returned" in out, f"Return code {returncode}: {out}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_drekar_launch_process_posix_signal_burst():
+    """Many signals in a row do not deadlock wait_exit_callback(). The signal handler runs between bytecodes of the
+    main thread: if it took a lock (Event.set()), a signal arriving while that lock is held would hang the process."""
+    code = ("import threading, drekar_launch_process; evt = threading.Event(); "
+            "drekar_launch_process.wait_exit_callback(evt.set); evt.wait(); print('returned', flush=True)")
+    for i in range(15):
+        proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            time.sleep(0.5 + (i % 5) * 0.1)
+            for j in range(200):
+                try:
+                    os.kill(proc.pid, subprocess.signal.SIGTERM if j % 2 else subprocess.signal.SIGINT)
+                except ProcessLookupError:
+                    break
+            try:
+                proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                assert False, f"The process hung on run {i}"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
