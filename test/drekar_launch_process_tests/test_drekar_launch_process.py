@@ -43,10 +43,13 @@ def _send_shutdown_signal(proc):
         os.kill(proc.pid, subprocess.signal.SIGINT)
 
 def _wait_proc_exit(proc):
-    try:
-        proc.join(timeout=10)
-    except subprocess.TimeoutExpired:
+    # Process.join() returns at the timeout without raising
+    proc.join(timeout=10)
+    if proc.is_alive():
+        proc.kill()
+        proc.join()
         assert False, "Process did not exit in time"
+    assert proc.exitcode == 0, f"Process exit code {proc.exitcode}"
         
 
 def _sub_launch_wait_exit():
@@ -94,3 +97,27 @@ def test_drekar_launch_process_callback_exit():
     print("Sent shutdown")
     _wait_proc_exit(launch_proc)
     print("Process exited")
+
+def _run_and_signal(code, sig):
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        time.sleep(2)
+        proc.send_signal(sig)
+        out, _ = proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    return proc.returncode, out.decode(errors="replace")
+
+
+import pytest
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM"])
+@pytest.mark.parametrize("call", ["wait_exit()", "wait_exit_callback(evt.set); evt.wait()"])
+def test_drekar_launch_process_posix_signals(sig, call):
+    """wait_exit() and wait_exit_callback() return on SIGINT and SIGTERM instead of the process being terminated"""
+    code = f"import threading, drekar_launch_process; evt = threading.Event(); drekar_launch_process.{call}; print('returned')"
+    returncode, out = _run_and_signal(code, getattr(subprocess.signal, sig))
+    assert returncode == 0 and "returned" in out, f"Return code {returncode}: {out}"

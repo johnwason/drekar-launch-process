@@ -10,8 +10,32 @@ def wait_exit():
     if sys.platform == "win32":
         _win32_wait_exit()
     else:
-        import signal
-        signal.sigwait([signal.SIGTERM,signal.SIGINT])
+        _posix_wait_exit()
+
+def _posix_wait_exit():
+    import signal
+    signals = [signal.SIGTERM, signal.SIGINT]
+    if threading.current_thread() is threading.main_thread():
+        # Handle the signals in Python until one arrives. sigwait() alone does not work: the signals must be blocked
+        # in every thread for sigwait() to receive them, otherwise SIGTERM terminates the process.
+        evt = threading.Event()
+        def handler(signum, frame):
+            evt.set()
+        old_handlers = {s: signal.signal(s, handler) for s in signals}
+        try:
+            while not evt.wait(1):
+                pass
+        finally:
+            for s, h in old_handlers.items():
+                signal.signal(s, h if h is not None else signal.SIG_DFL)
+    else:
+        # signal.signal() only works in the main thread. Block the signals in this thread and wait for them; the
+        # other threads must block them too.
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        try:
+            signal.sigwait(signals)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
     
 def wait_exit_callback(callback):
     if sys.platform != "win32":
@@ -38,8 +62,8 @@ def wait_exit_callback(callback):
             traceback.print_exc()
         callback()
     
-    t = threading.Thread(target=t_func)
-    t.setDaemon(True)
+    # setDaemon() is deprecated
+    t = threading.Thread(target=t_func, daemon=True)
     t.start()
 
     # Block signals in main thread
@@ -59,6 +83,12 @@ if sys.platform == "win32":
     import ctypes
     import ctypes.wintypes
 
+    # Private instances of the DLLs, so the function types set here do not affect other users of ctypes.windll.
+    # Handles and LRESULT are pointer sized: without restype and argtypes, ctypes would truncate them to 32 bit ints.
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ERROR_CLASS_ALREADY_EXISTS = 1410
+
     WNDPROCTYPE = ctypes.WINFUNCTYPE(ctypes.wintypes.LPARAM, ctypes.wintypes.HWND, ctypes.wintypes.UINT, 
                                      ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM)
     CtrlCHandlerRoutine = ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.DWORD)
@@ -68,6 +98,25 @@ if sys.platform == "win32":
     CTRL_C_EVENT = 0
     CTRL_BREAK_EVENT = 1
     CTRL_CLOSE_EVENT = 2
+
+    _user32.CreateWindowExW.restype = ctypes.wintypes.HWND
+    _user32.CreateWindowExW.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPCWSTR,
+                                        ctypes.wintypes.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                        ctypes.wintypes.HWND, ctypes.wintypes.HMENU, ctypes.wintypes.HINSTANCE,
+                                        ctypes.wintypes.LPVOID]
+    _user32.DefWindowProcW.restype = ctypes.wintypes.LPARAM
+    _user32.DefWindowProcW.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.UINT, ctypes.wintypes.WPARAM,
+                                       ctypes.wintypes.LPARAM]
+    _user32.DestroyWindow.argtypes = [ctypes.wintypes.HWND]
+    _user32.PostMessageW.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.UINT, ctypes.wintypes.WPARAM,
+                                     ctypes.wintypes.LPARAM]
+    _user32.GetMessageW.argtypes = [ctypes.POINTER(ctypes.wintypes.MSG), ctypes.wintypes.HWND, ctypes.wintypes.UINT,
+                                    ctypes.wintypes.UINT]
+    _user32.TranslateMessage.argtypes = [ctypes.POINTER(ctypes.wintypes.MSG)]
+    _user32.DispatchMessageW.argtypes = [ctypes.POINTER(ctypes.wintypes.MSG)]
+    _user32.DispatchMessageW.restype = ctypes.wintypes.LPARAM
+    _kernel32.GetModuleHandleW.restype = ctypes.wintypes.HMODULE
+    _kernel32.GetModuleHandleW.argtypes = [ctypes.wintypes.LPCWSTR]
 
     class WNDCLASSEX(ctypes.Structure):
         _fields_ = [("cbSize", ctypes.c_uint),
@@ -85,12 +134,11 @@ if sys.platform == "win32":
 
     def _PyWndProcedure(hWnd, Msg, wParam, lParam):
         if Msg == WM_DESTROY:
-            ctypes.windll.user32.PostQuitMessage(0)
+            _user32.PostQuitMessage(0)
         elif Msg == WM_CLOSE:
-            ctypes.windll.user32.DestroyWindow(hWnd)
+            _user32.DestroyWindow(hWnd)
         else:
-            return ctypes.windll.user32.DefWindowProcW(hWnd, Msg, ctypes.wintypes.WPARAM(wParam),
-                                                                ctypes.wintypes.LPARAM(lParam))
+            return _user32.DefWindowProcW(hWnd, Msg, wParam, lParam)
         return 0
 
     WndProc = WNDPROCTYPE(_PyWndProcedure)
@@ -106,7 +154,7 @@ if sys.platform == "win32":
 
     def _win32_create_message_hwnd():
         
-        hInst = ctypes.windll.kernel32.GetModuleHandleW(0)
+        hInst = _kernel32.GetModuleHandleW(None)
         wclassName = 'drekar_message_window'
         wname = 'drekar_hidden_window'
         
@@ -116,10 +164,13 @@ if sys.platform == "win32":
         wndClass.lpszClassName = wclassName
         wndClass.hInstance = hInst
 
-        regRes = ctypes.windll.user32.RegisterClassExW(ctypes.byref(wndClass))
-        assert regRes, "Could not create win32 message wnd class"
+        # The class stays registered after the first window: a second wait (for example wait_exit() after
+        # wait_exit_callback()) reuses it
+        regRes = _user32.RegisterClassExW(ctypes.byref(wndClass))
+        assert regRes or ctypes.get_last_error() == ERROR_CLASS_ALREADY_EXISTS, \
+            "Could not create win32 message wnd class"
 
-        hWnd = ctypes.windll.user32.CreateWindowExW( 0, wclassName, wname, 0, 0, 0, 0, 0, HWND_MESSAGE, None, None, None )
+        hWnd = _user32.CreateWindowExW( 0, wclassName, wname, 0, 0, 0, 0, 0, HWND_MESSAGE, None, None, None )
         assert hWnd, "Could not create win32 message hwnd"
         return hWnd
 
@@ -135,17 +186,21 @@ if sys.platform == "win32":
 
         ctrl_c_handler_ptr = CtrlCHandlerRoutine(ctrl_c_handler)
         
-        ctypes.windll.kernel32.SetConsoleCtrlHandler(ctrl_c_handler_ptr, 1)
-        
-        msg = ctypes.wintypes.MSG()
-        lpmsg = ctypes.pointer(msg)
-        while ctypes.windll.user32.GetMessageA(lpmsg, 0, 0, 0) != 0:
-            ctypes.windll.user32.TranslateMessage(lpmsg)
-            ctypes.windll.user32.DispatchMessageA(lpmsg)
-
-        ctypes.windll.kernel32.SetConsoleCtrlHandler(_ctrl_c_empty_handler_ptr, 1)
+        _kernel32.SetConsoleCtrlHandler(ctrl_c_handler_ptr, 1)
+        try:
+            msg = ctypes.wintypes.MSG()
+            lpmsg = ctypes.pointer(msg)
+            # GetMessage returns -1 on error
+            while _user32.GetMessageW(lpmsg, None, 0, 0) > 0:
+                _user32.TranslateMessage(lpmsg)
+                _user32.DispatchMessageW(lpmsg)
+        finally:
+            # Keep ignoring Ctrl-C while the program shuts down. Remove this wait's handler: its function pointer is
+            # freed when this function returns.
+            _kernel32.SetConsoleCtrlHandler(_ctrl_c_empty_handler_ptr, 1)
+            _kernel32.SetConsoleCtrlHandler(ctrl_c_handler_ptr, 0)
 
     def _win32_post_hwnd_close(hWnd):
-        ctypes.windll.user32.PostMessageW(hWnd,WM_CLOSE,0,0)
+        _user32.PostMessageW(hWnd,WM_CLOSE,0,0)
 
 __all__ = ["wait_exit","wait_exit_callback","wait_exit_stop_loop"]
