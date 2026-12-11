@@ -165,3 +165,25 @@ def test_drekar_launch_process_posix_signal_burst():
             if proc.poll() is None:
                 proc.kill()
                 proc.communicate()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_drekar_launch_process_posix_other_signal():
+    """Another signal with a Python handler (it is written to the same wakeup fd) is not an exit request"""
+    code = ("import signal, threading, drekar_launch_process; evt = threading.Event(); "
+            "signal.signal(signal.SIGHUP, lambda s, f: print('hup', flush=True)); "
+            "drekar_launch_process.wait_exit_callback(evt.set); print('ready', flush=True); evt.wait(); "
+            "print('returned', flush=True)")
+    proc = _start_and_wait_ready(code)
+    try:
+        proc.send_signal(subprocess.signal.SIGHUP)
+        assert proc.stdout.readline().strip() == b"hup"
+        time.sleep(1)
+        assert proc.poll() is None, "SIGHUP made wait_exit_callback() return"
+        proc.send_signal(subprocess.signal.SIGTERM)
+        out, _ = proc.communicate(timeout=10)
+        assert proc.returncode == 0 and b"returned" in out, f"Return code {proc.returncode}: {out!r}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
