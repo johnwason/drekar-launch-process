@@ -21,11 +21,47 @@ def _posix_signal_pipe():
     os.set_blocking(write_fd, False)
     def handler(signum, frame):
         try:
-            os.write(write_fd, b"x")
+            # The signal number, as the wakeup fd writes it
+            os.write(write_fd, bytes([signum]))
         except OSError:
             # The pipe is full: a byte is already waiting
             pass
     return read_fd, write_fd, handler
+
+def _posix_read_exit_signal(read_fd):
+    """Wait until SIGINT or SIGTERM is written to the pipe. The wakeup fd also gets the numbers of other signals that
+    have a Python handler (SIGCHLD, SIGHUP...): those are not an exit request."""
+    import os
+    import signal
+    exit_signals = (int(signal.SIGINT), int(signal.SIGTERM))
+    while True:
+        data = os.read(read_fd, 512)
+        if not data or any(b in exit_signals for b in data):
+            return
+
+def _posix_set_wakeup_fd(write_fd):
+    """Make CPython's C signal handler write to the pipe. The Python handler alone can miss the signals: CPython runs
+    it later in the main thread, and a signal arriving just before the main thread blocks in a C call (a lock wait,
+    a read) is noted but does not wake it. The wakeup fd is written right away, from the thread the signal arrives
+    in. There is only one wakeup fd per process: if another one is set (for example by asyncio's
+    add_signal_handler()), keep it and rely on the Python handler. Returns True if the wakeup fd was set."""
+    import signal
+    try:
+        old_fd = signal.set_wakeup_fd(write_fd, warn_on_full_buffer=False)
+    except TypeError:
+        # Python 3.6
+        old_fd = signal.set_wakeup_fd(write_fd)
+    if old_fd != -1:
+        signal.set_wakeup_fd(old_fd)
+        return False
+    return True
+
+def _posix_clear_wakeup_fd(write_fd):
+    import signal
+    old_fd = signal.set_wakeup_fd(-1)
+    if old_fd not in (-1, write_fd):
+        # Another wakeup fd was set since: keep it
+        signal.set_wakeup_fd(old_fd)
 
 def _posix_wait_exit():
     import os
@@ -36,10 +72,12 @@ def _posix_wait_exit():
         # in every thread for sigwait() to receive them, otherwise SIGTERM terminates the process.
         read_fd, write_fd, handler = _posix_signal_pipe()
         old_handlers = {s: signal.signal(s, handler) for s in signals}
+        wakeup_fd_set = _posix_set_wakeup_fd(write_fd)
         try:
-            # The handler runs when a signal interrupts the read; the read is retried and gets its byte (PEP 475)
-            os.read(read_fd, 1)
+            _posix_read_exit_signal(read_fd)
         finally:
+            if wakeup_fd_set:
+                _posix_clear_wakeup_fd(write_fd)
             for s, h in old_handlers.items():
                 signal.signal(s, h if h is not None else signal.SIG_DFL)
             os.close(read_fd)
@@ -75,7 +113,7 @@ def wait_exit_callback(callback):
                         atexit.unregister(_stop_loop)
                     except Exception: pass
             else:
-                os.read(read_fd, 1)
+                _posix_read_exit_signal(read_fd)
         except Exception:
             traceback.print_exc()
         callback()
@@ -87,9 +125,11 @@ def wait_exit_callback(callback):
     # Block signals in main thread
     if sys.platform != "win32":
         import signal
-        # The handler runs in the main thread and wakes the waiting thread through the pipe
+        # The C signal handler wakes the waiting thread through the pipe (the wakeup fd); the Python handler also
+        # writes to it, in case another wakeup fd is set. The wakeup fd stays set for the life of the process.
         signal.signal(signal.SIGTERM, signal_handler)
         signal.signal(signal.SIGINT, signal_handler)
+        _posix_set_wakeup_fd(write_fd)
 
 def wait_exit_stop_loop(loop): 
     wait_exit_callback(lambda: loop.call_soon_threadsafe(loop.stop))
